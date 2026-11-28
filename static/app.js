@@ -778,7 +778,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const query = (historySearchInput ? historySearchInput.value : '').toLowerCase().trim();
         const scoreOp = historyScoreOp ? historyScoreOp.value : 'all';
         const scoreLimit = historyScoreVal ? parseInt(historyScoreVal.value, 10) : NaN;
-        const sortBy = historySortSelect ? historySortSelect.value : 'score_desc';
+        const sortBy = historySortSelect ? historySortSelect.value : 'newest';
         
         let filteredDomains = Object.keys(historyDomainsCache).filter(dom => {
             // 1. Search Query
