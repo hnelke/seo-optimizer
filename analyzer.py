@@ -3,7 +3,7 @@ import re
 import socket
 import ipaddress
 import urllib.parse
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 import httpx
 from bs4 import BeautifulSoup
 
@@ -123,10 +123,25 @@ QUESTION_WORDS = [
     "who", "what", "why", "how", "where", "when", "which", "whose", "whom"
 ]
 
-# Direct answer starters (German and English)
+# Direct answer starters (German and English) - broad natural openings
 DIRECT_ANSWER_STARTERS = [
     "ist", "sind", "bedeutet", "bezeichnet", "definiert", "wird als", "kann als",
-    "is", "are", "means", "refers to", "defines", "is defined as", "can be", "to do this"
+    "ermöglicht", "bietet", "umfasst", "besteht aus", "funktioniert", "hilft",
+    "kostet", "dauert", "gilt", "ja", "nein", "grundsätzlich", "in der regel",
+    "meistens", "normalerweise", "kurz gesagt", "dazu", "zuerst", "zunächst",
+    "is", "are", "means", "refers to", "defines", "is defined as", "can be", "to do this",
+    "allows", "provides", "consists of", "works", "helps", "costs", "takes",
+    "yes", "no", "generally", "typically", "usually", "in short", "first"
+]
+
+# Indirect / filler openings that delay the actual answer
+INDIRECT_FILLER_STARTERS = [
+    "viele menschen fragen", "viele leute fragen", "oft wird gefragt",
+    "in diesem artikel", "in diesem abschnitt", "in diesem beitrag",
+    "bevor wir", "schauen wir uns", "werfen wir einen blick",
+    "es gibt viele gründe", "das ist eine gute frage",
+    "many people ask", "in this article", "in this section",
+    "before we", "let's take a look", "that's a good question"
 ]
 
 def clean_text(text: str) -> str:
@@ -426,6 +441,73 @@ class SEOAnalyzer:
             }
         }
 
+    @staticmethod
+    def _evaluate_qa_answer(answer_text: str, tag_name: str) -> Tuple[int, str, str, str]:
+        """Evaluates whether an answer block directly and concisely addresses a question heading."""
+        words = answer_text.split()
+        words_in_answer = len(words)
+        if words_in_answer < 12:
+            return (
+                words_in_answer,
+                "needs_work",
+                "Verbesserungswürdig",
+                f"Die Antwort ist sehr kurz ({words_in_answer} Wörter) und liefert ggf. zu wenig Kontext für eine eigenständige Antwort."
+            )
+
+        # Extract the first sentence to evaluate the opening without penalizing detailed follow-ups
+        first_sentence = re.split(r'[.!?]+', answer_text, maxsplit=1)[0].strip()
+        first_sentence_words = len(first_sentence.split()) if first_sentence else words_in_answer
+        opening_lower = " ".join(words[:10]).lower()
+        first_sentence_lower = first_sentence.lower()
+
+        # Check for indirect filler intros that delay the actual answer
+        has_filler_intro = any(filler in opening_lower for filler in INDIRECT_FILLER_STARTERS)
+        if has_filler_intro:
+            return (
+                words_in_answer,
+                "needs_work",
+                "Mittelmäßig",
+                "Die Antwort beginnt mit einer einleitenden Floskel statt direkt auf die Frage einzugehen."
+            )
+
+        is_list = tag_name in ("ul", "ol")
+        if is_list:
+            is_length_optimal = words_in_answer <= 250
+        else:
+            # Allow natural paragraph lengths (12-120 words), or longer blocks if the lead sentence is concise
+            is_length_optimal = words_in_answer <= 120 or (words_in_answer <= 180 and first_sentence_words <= 30)
+
+        if not is_length_optimal:
+            return (
+                words_in_answer,
+                "needs_work",
+                "Verbesserungswürdig",
+                f"Der Antwortblock ist recht lang ({words_in_answer} Wörter) ohne prägnanten Einstiegssatz. Stelle eine kurze Kernaussage voran."
+            )
+
+        # Directness: lists, direct starters/facts/numbers in first sentence, or a concise lead sentence
+        has_direct_starter = any(
+            re.search(rf'\b{re.escape(starter)}\b', first_sentence_lower)
+            for starter in DIRECT_ANSWER_STARTERS
+        )
+        has_factual_number = bool(re.search(r'\d', first_sentence))
+        has_concise_lead = first_sentence_words <= 25
+
+        if is_list or has_direct_starter or has_factual_number or has_concise_lead:
+            return (
+                words_in_answer,
+                "optimized",
+                "Sehr Gut",
+                "Dieser Block beantwortet die Frage direkt und ist gut für KI-Modelle strukturiert."
+            )
+
+        return (
+            words_in_answer,
+            "needs_work",
+            "Mittelmäßig",
+            "Der Einstiegssatz ist recht verschachtelt. Formuliere die Kernaussage im ersten Satz etwas direkter."
+        )
+
     def _audit_aeo(self) -> Dict[str, Any]:
         """Audits page content for Answer Engine Optimization (AEO) & AI Search Overviews."""
         score = 100
@@ -462,31 +544,10 @@ class SEOAnalyzer:
 
                 if sibling:
                     answer_text = clean_text(sibling.get_text())
-                    words_in_answer = len(answer_text.split())
-                    
-                    # Checks for direct answers:
-                    # 1. Length rule (40 to 70 words is optimal for AI models to extract as a direct quote/summary)
-                    is_length_optimal = 30 <= words_in_answer <= 80
-                    
-                    # 2. Semantic directness: Does the text start with a direct definition/response word?
-                    # Check first few words
-                    first_few_words = " ".join(answer_text.split()[:5]).lower()
-                    has_direct_starter = any(starter in first_few_words for starter in DIRECT_ANSWER_STARTERS)
-                    # Also check if it directly states a fact rather than beating around the bush
-                    
-                    status = "optimized"
-                    rating = "Sehr Gut"
-                    feedback = "Dieser Absatz ist hervorragend als direktes Antwort-Snippet für KI-Modelle strukturiert."
+                    words_in_answer, status, rating, feedback = self._evaluate_qa_answer(
+                        answer_text, sibling.name
+                    )
 
-                    if not is_length_optimal:
-                        status = "needs_work"
-                        rating = "Verbesserungswürdig"
-                        feedback = f"Die Wortanzahl ({words_in_answer} Wörter) ist ungeeignet. Versuche die direkte Antwort prägnanter zu fassen (optimal 40-60 Wörter)."
-                    elif not has_direct_starter:
-                        status = "needs_work"
-                        rating = "Mittelmäßig"
-                        feedback = "Die Antwort beginnt nicht direkt. Starte den ersten Satz des Absatzes präzise mit dem Subjekt und einer direkten Definition (z.B. '[Thema] ist...')."
-                    
                     if status == "optimized":
                         aeo_optimized_count += 1
 
@@ -521,13 +582,13 @@ class SEOAnalyzer:
             })
         else:
             optimization_rate = (aeo_optimized_count / question_headings_count) * 100
-            if optimization_rate < 50:
+            if optimization_rate < 40:
                 score -= 15
                 details.append({
                     "id": "low_aeo_optimization",
                     "status": "warning",
                     "message": f"Nur {aeo_optimized_count} von {question_headings_count} Q&A-Blöcken sind KI-optimiert ({round(optimization_rate)}%).",
-                    "info": "Optimiere die Absätze direkt nach deinen Frage-Überschriften. Halte sie kurz (40-60 Wörter) und beginne mit einer direkten Definition."
+                    "info": "Achte darauf, dass nach Frage-Überschriften zeitnah eine klare, direkte Antwort ohne lange Einleitungsfloskeln folgt."
                 })
             else:
                 details.append({
