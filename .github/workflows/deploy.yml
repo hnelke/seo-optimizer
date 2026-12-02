@@ -51,7 +51,7 @@ jobs:
             cp .env.example .env
           elif [ -f ".env" ]; then
             grep -q "^ADMIN_USERNAME=" .env || echo -e "\n# Admin Login Zugangsdaten\nADMIN_USERNAME=hnelke@gmail.com\nADMIN_PASSWORD=" >> .env
-            grep -q "^GEMINI_MODEL=" .env || echo "GEMINI_MODEL=gemini-2.5-flash" >> .env
+            grep -q "^GEMINI_MODEL=" .env || echo "GEMINI_MODEL=gemini-4-hydrogen" >> .env
           fi
           
           # Setup python environment using existing 'venv' folder

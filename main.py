@@ -68,34 +68,34 @@ def update_dotenv_values(updates: dict, dotenv_path=dotenv_file):
 
 DEFAULT_GEMINI_MODELS = [
     {
-        "id": "gemini-2.5-flash",
-        "name": "Gemini 2.5 Flash (Standard – Empfohlen)",
-        "description": "Optimales Verhältnis aus Geschwindigkeit, Kosten und semantischer Textanalyse."
+        "id": "gemini-4-hydrogen",
+        "name": "Gemini 4 Hydrogen (Standard – Empfohlen)",
+        "description": "Schnell & effizient für alltägliche Textanalyse, Agenten-Workflows und multimodale Aufgaben."
     },
     {
-        "id": "gemini-2.5-pro",
-        "name": "Gemini 2.5 Pro (Deep Reasoning & Analyse)",
-        "description": "Maximale sprachliche und analytische Tiefe für komplexe Webseitentexte."
+        "id": "gemini-4-neon",
+        "name": "Gemini 4 Neon (Frontier-Intelligenz)",
+        "description": "Hohe analytische Präzision und schnelle End-to-End-Ausführung für anspruchsvolle Aufgaben."
     },
     {
-        "id": "gemini-2.5-flash-lite",
-        "name": "Gemini 2.5 Flash-Lite (Ultra-Schnell)",
-        "description": "Besonders schnelle und ressourcenschonende KI-Auswertung."
+        "id": "gemini-4-carbon",
+        "name": "Gemini 4 Carbon (Deep Reasoning)",
+        "description": "Stärkstes Reasoning-Modell für maximale analytische Tiefe und komplexe Webseitentexte."
     },
     {
-        "id": "gemini-3-flash-preview",
-        "name": "Gemini 3 Flash Preview (Next-Gen Flash)",
-        "description": "Vorschau auf die neueste Gemini 3 Flash Generation."
+        "id": "gemini-4-argon",
+        "name": "Gemini 4 Argon (Enterprise & Analyse)",
+        "description": "Spezialisiert auf tiefe, mehrstufige Analysen in anspruchsvollen Fachbereichen."
     },
     {
-        "id": "gemini-3.1-pro-preview",
-        "name": "Gemini 3.1 Pro Preview (Next-Gen Flaggschiff)",
-        "description": "Neueste Gemini 3.1 Pro Generation für höchste Ansprüche."
+        "id": "gemini-3.8-flash",
+        "name": "Gemini 3.8 Flash",
+        "description": "Schnelles, leistungsstarkes Flash-Modell der Gemini-3.8-Generation."
     },
     {
-        "id": "gemini-2.0-flash",
-        "name": "Gemini 2.0 Flash",
-        "description": "Bewährtes und schnelles multimodales Modell."
+        "id": "gemini-3.5-flash-lite",
+        "name": "Gemini 3.5 Flash-Lite (Ultra-Schnell)",
+        "description": "Besonders schnelle und ressourcenschonende KI-Auswertung für hohen Durchsatz."
     }
 ]
 
@@ -106,7 +106,7 @@ def ensure_dotenv_exists(dotenv_path=dotenv_file):
             default_content = (
                 "# Google Gemini API Einstellungen (über Admin-Panel verwaltbar)\n"
                 "GEMINI_API_KEY=\n"
-                "GEMINI_MODEL=gemini-2.5-flash\n\n"
+                "GEMINI_MODEL=gemini-4-hydrogen\n\n"
                 "# Admin Login Zugangsdaten\n"
                 "ADMIN_USERNAME=hnelke@gmail.com\n"
                 "ADMIN_PASSWORD=\n"
@@ -121,7 +121,7 @@ def ensure_dotenv_exists(dotenv_path=dotenv_file):
                 content = f.read()
             additions = []
             if "GEMINI_MODEL=" not in content:
-                additions.append("GEMINI_MODEL=gemini-2.5-flash")
+                additions.append("GEMINI_MODEL=gemini-4-hydrogen")
             if "ADMIN_USERNAME=" not in content:
                 additions.append("\n# Admin Login Zugangsdaten\nADMIN_USERNAME=hnelke@gmail.com")
             if "ADMIN_PASSWORD=" not in content:
@@ -137,7 +137,7 @@ def ensure_dotenv_exists(dotenv_path=dotenv_file):
 ensure_dotenv_exists()
 load_dotenv()
 
-from analyzer import fetch_and_analyze
+from analyzer import fetch_and_analyze, validate_public_url
 
 app = FastAPI(
     title="SEO & KI-Readiness Analyzer",
@@ -261,7 +261,7 @@ class BulkDeleteRequest(BaseModel):
 
 class AdminSettingsRequest(BaseModel):
     gemini_api_key: Optional[str] = ""
-    gemini_model: Optional[str] = "gemini-2.5-flash"
+    gemini_model: Optional[str] = "gemini-4-hydrogen"
 
 class AdminModelsRequest(BaseModel):
     gemini_api_key: Optional[str] = None
@@ -329,13 +329,11 @@ async def favicon():
 
 @app.post("/api/analyze")
 async def api_analyze(request: AnalyzeRequest):
-    url = request.url.strip().lower()
-    if not url:
-        raise HTTPException(status_code=400, detail="Die URL darf nicht leer sein.")
-    
-    if not url.startswith(("http://", "https://")) and "." not in url:
-        raise HTTPException(status_code=400, detail="Bitte gib eine gültige Domain oder URL ein (z. B. wikipedia.org).")
-        
+    try:
+        url = validate_public_url(request.url)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
     try:
         load_dotenv()
         # Pass the api key to fetch_and_analyze if provided in request
@@ -343,6 +341,8 @@ async def api_analyze(request: AnalyzeRequest):
         # Save report to reports.json
         saved = save_report(report)
         return saved
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -442,7 +442,7 @@ async def api_get_admin_settings(_admin: str = Depends(require_admin)):
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if api_key == "your_gemini_api_key_here":
         api_key = ""
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    model = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
     if model.startswith("models/"):
         model = model[len("models/"):]
     return {
@@ -456,11 +456,11 @@ async def api_get_admin_settings(_admin: str = Depends(require_admin)):
 async def api_save_admin_settings(request: AdminSettingsRequest, _admin: str = Depends(require_admin)):
     """Saves the Google Gemini API Key and selected LLM model to .env on the server."""
     api_key = (request.gemini_api_key or "").strip()
-    model = (request.gemini_model or "gemini-2.5-flash").strip()
+    model = (request.gemini_model or "gemini-4-hydrogen").strip()
     if model.startswith("models/"):
         model = model[len("models/"):]
     if not model:
-        model = "gemini-2.5-flash"
+        model = "gemini-4-hydrogen"
 
     try:
         update_dotenv_values({
@@ -522,18 +522,22 @@ async def api_fetch_gemini_models(request: AdminModelsRequest, _admin: str = Dep
                 "description": desc[:140]
             })
 
-        # Sort so newest/recommended (2.5, 3, 2.0) appear at the top
+        # Sort so newest/recommended (4, 3.8, 3.5, 3, 2.5) appear at the top
         def model_sort_key(item):
             mid = item["id"]
-            if mid == "gemini-2.5-flash":
+            if mid == "gemini-4-hydrogen":
                 return (0, mid)
-            if mid.startswith("gemini-2.5"):
+            if mid.startswith("gemini-4"):
                 return (1, mid)
-            if mid.startswith("gemini-3"):
+            if mid.startswith("gemini-3.8"):
                 return (2, mid)
-            if mid.startswith("gemini-2.0"):
+            if mid.startswith("gemini-3.5"):
                 return (3, mid)
-            return (4, mid)
+            if mid.startswith("gemini-3"):
+                return (4, mid)
+            if mid.startswith("gemini-2.5"):
+                return (5, mid)
+            return (6, mid)
 
         live_models.sort(key=model_sort_key)
 

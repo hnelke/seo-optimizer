@@ -1,9 +1,114 @@
 import os
 import re
+import socket
+import ipaddress
 import urllib.parse
 from typing import Dict, Any, List, Optional
 import httpx
 from bs4 import BeautifulSoup
+
+FORBIDDEN_URL_CHARS = set('\\<>"\'`;|${}()[]^')
+FORBIDDEN_ENCODED_SEQUENCES = (
+    "%00", "%5c", "%3c", "%3e", "%22", "%27", "%60", "%3b", "%7c", "%24", "%7b", "%7d", "%28", "%29"
+)
+ALLOWED_HTTP_PORTS = {None, 80, 443, 8080, 8443}
+MAX_URL_LENGTH = 512
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9]{2,59})$")
+
+
+def _check_public_ip(ip_str: str) -> None:
+    """Raises ValueError if an IP address is private, loopback, link-local, or otherwise non-public."""
+    ip_obj = ipaddress.ip_address(ip_str)
+    if (
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        raise ValueError("Zugriff auf interne, lokale oder private Netzwerkadressen ist nicht erlaubt.")
+
+
+def validate_public_url(raw_url: str) -> str:
+    """Validates and normalizes a user-supplied URL against injection, path traversal, and SSRF."""
+    if not raw_url or not isinstance(raw_url, str):
+        raise ValueError("Die URL darf nicht leer sein.")
+
+    cleaned = raw_url.strip().lower()
+    if not cleaned:
+        raise ValueError("Die URL darf nicht leer sein.")
+    if len(cleaned) > MAX_URL_LENGTH:
+        raise ValueError(f"Die URL ist zu lang (maximal {MAX_URL_LENGTH} Zeichen).")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("Die URL darf keine Leer- oder Steuerzeichen enthalten.")
+    if any(ch in FORBIDDEN_URL_CHARS for ch in cleaned):
+        raise ValueError("Ungültige Sonderzeichen in der URL erkannt (z. B. Backslash, Anführungszeichen oder Befehlszeichen sind nicht erlaubt).")
+    if any(seq in cleaned for seq in FORBIDDEN_ENCODED_SEQUENCES):
+        raise ValueError("Ungültige kodierte Sonderzeichen in der URL erkannt.")
+    if "://" in cleaned and not cleaned.startswith(("http://", "https://")):
+        raise ValueError("Nur http:// oder https:// URLs sind zulässig.")
+    if not cleaned.startswith(("http://", "https://")) and re.match(r"^[a-z][a-z0-9+.-]*:", cleaned):
+        raise ValueError("Ungültiges URL-Protokoll. Erlaubt sind nur http:// und https://.")
+
+    candidate = cleaned if cleaned.startswith(("http://", "https://")) else f"https://{cleaned}"
+    parsed = urllib.parse.urlparse(candidate)
+
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Nur http:// oder https:// URLs sind zulässig.")
+    if parsed.username or parsed.password or "@" in parsed.netloc:
+        raise ValueError("Benutzerdaten (@) in der URL sind nicht erlaubt.")
+
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("Ungültiger Port in der URL.")
+    if port not in ALLOWED_HTTP_PORTS:
+        raise ValueError("Dieser Port ist nicht zulässig. Erlaubt sind nur Standard-Webports (80, 443, 8080, 8443).")
+
+    hostname = (parsed.hostname or "").rstrip(".")
+    if not hostname or ".." in hostname:
+        raise ValueError("Bitte gib eine gültige Domain oder URL ein (z. B. nelke.com).")
+    if hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal", ".arpa")):
+        raise ValueError("Lokale oder interne Hostnamen sind nicht erlaubt.")
+
+    # Reject private/loopback/internal raw IP addresses
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass  # Normal domain name, not a raw IP
+    else:
+        _check_public_ip(hostname)
+
+    # Convert IDN (e.g., münchen.de) to ASCII punycode and validate domain labels
+    try:
+        ascii_host = hostname.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError("Ungültiger Domainname.")
+
+    labels = ascii_host.split(".")
+    if len(labels) < 2 or any(not HOSTNAME_LABEL_RE.match(lbl) for lbl in labels) or not TLD_RE.match(labels[-1]):
+        raise ValueError("Bitte gib eine gültige Domain oder URL ein (z. B. nelke.com).")
+
+    # Block path traversal segments like /../ or /..
+    path_segments = [seg for seg in parsed.path.split("/") if seg]
+    if any(seg in (".", "..") for seg in path_segments):
+        raise ValueError("Pfadangaben mit '..' sind nicht erlaubt.")
+
+    # Resolve DNS and block any private/loopback/internal IP (SSRF protection)
+    try:
+        addr_infos = socket.getaddrinfo(ascii_host, None)
+        for info in addr_infos:
+            resolved_ip = info[4][0]
+            _check_public_ip(resolved_ip)
+    except socket.gaierror:
+        # Domain could not be resolved; let HTTP client or caller report connection error
+        pass
+
+    return candidate
 
 # List of high-authority domains for citation checks
 HIGH_AUTHORITY_DOMAINS = [
@@ -735,11 +840,11 @@ class SEOAnalyzer:
         api_key = (self.gemini_api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
         if api_key == "your_gemini_api_key_here":
             api_key = ""
-        model_id = (self.gemini_model or os.environ.get("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+        model_id = (self.gemini_model or os.environ.get("GEMINI_MODEL") or "gemini-4-hydrogen").strip()
         if model_id.startswith("models/"):
             model_id = model_id[len("models/"):]
         if not model_id:
-            model_id = "gemini-2.5-flash"
+            model_id = "gemini-4-hydrogen"
         
         if api_key:
             try:
@@ -1016,11 +1121,29 @@ class SEOAnalyzer:
             }
         }
 
+async def _get_with_safe_redirects(url: str, headers: Dict[str, str], verify: bool) -> httpx.Response:
+    """Fetches a URL while validating every redirect target against SSRF and injection rules."""
+    current_url = validate_public_url(url)
+    max_redirects = 5
+
+    async with httpx.AsyncClient(follow_redirects=False, timeout=15.0, verify=verify) as client:
+        for _ in range(max_redirects + 1):
+            response = await client.get(current_url, headers=headers)
+            if response.is_redirect:
+                location = response.headers.get("location")
+                if not location:
+                    break
+                next_url = urllib.parse.urljoin(current_url, location)
+                current_url = validate_public_url(next_url)
+                continue
+            return response
+
+    raise Exception("Zu viele Weiterleitungen (Redirects) bei der angeforderten URL.")
+
+
 async def fetch_and_analyze(url: str, gemini_api_key: Optional[str] = None, gemini_model: Optional[str] = None) -> Dict[str, Any]:
     """Helper that fetches a URL and executes the analysis."""
-    # Ensure URL has a scheme
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
+    url = validate_public_url(url)
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -1030,29 +1153,32 @@ async def fetch_and_analyze(url: str, gemini_api_key: Optional[str] = None, gemi
 
     try:
         # Try with SSL verification enabled first
-        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
-            response = await client.get(url, headers=headers)
-    except Exception as e:
-        # Fallback: Retry with SSL verification disabled
+        response = await _get_with_safe_redirects(url, headers, verify=True)
+    except ValueError:
+        raise
+    except httpx.TimeoutException as te:
+        raise Exception(f"Timeout: Die Webseite hat nicht rechtzeitig geantwortet ({str(te)}).")
+    except Exception:
+        # Fallback: Retry with SSL verification disabled for sites with misconfigured certs
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, verify=False) as client:
-                response = await client.get(url, headers=headers)
+            response = await _get_with_safe_redirects(url, headers, verify=False)
+        except ValueError:
+            raise
         except httpx.ConnectError as ce:
             raise Exception(f"Verbindungsfehler: Die Domain konnte nicht erreicht werden ({str(ce)}). Prüfe die Schreibweise.")
         except httpx.TimeoutException as te:
             raise Exception(f"Timeout: Die Webseite hat nicht rechtzeitig geantwortet ({str(te)}).")
         except Exception as inner_e:
             raise Exception(f"Fehler beim Laden der Webseite: {str(inner_e)}")
-    except httpx.TimeoutException as te:
-        raise Exception(f"Timeout: Die Webseite hat nicht rechtzeitig geantwortet ({str(te)}).")
-    except Exception as e:
-        raise Exception(f"Fehler beim Laden der Webseite: {str(e)}")
 
     if response.status_code != 200:
         raise Exception(f"HTTP Fehlerstatus {response.status_code}")
-    
+
+    if len(response.content) > MAX_RESPONSE_BYTES:
+        raise Exception("Die geladene Webseite ist zu groß für die Analyse (max. 5 MB).")
+
     html_content = response.text
-    
+
     # Run parser and analyzer
-    analyzer = SEOAnalyzer(url, html_content, gemini_api_key=gemini_api_key, gemini_model=gemini_model)
+    analyzer = SEOAnalyzer(str(response.url), html_content, gemini_api_key=gemini_api_key, gemini_model=gemini_model)
     return analyzer.analyze()

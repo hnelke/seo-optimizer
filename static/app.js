@@ -282,20 +282,117 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // === API CRAWL AND ANALYSIS ===
+    const FORBIDDEN_URL_CHARS_RE = /[\s\x00-\x1f\x7f\\<>"'`;|${}()[\]^]/;
+    const FORBIDDEN_URL_CHARS_GLOBAL_RE = /[\s\x00-\x1f\x7f\\<>"'`;|${}()[\]^]/g;
+    const FORBIDDEN_ENCODED_RE = /%(?:00|5c|3c|3e|22|27|60|3b|7c|24|7b|7d|28|29)/i;
+    const ALLOWED_WEB_PORTS = new Set(['', '80', '443', '8080', '8443']);
+
+    function isPrivateOrLocalHostname(host) {
+        if (!host) return true;
+        if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.arpa')) {
+            return true;
+        }
+        // Check IPv4 private/loopback/link-local/reserved ranges
+        const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+        if (ipv4Match) {
+            const octets = ipv4Match.slice(1).map(Number);
+            if (octets.some(o => o > 255)) return true;
+            const [a, b] = octets;
+            if (a === 0 || a === 10 || a === 127) return true;
+            if (a === 169 && b === 254) return true;
+            if (a === 172 && b >= 16 && b <= 31) return true;
+            if (a === 192 && b === 168) return true;
+            if (a === 100 && b >= 64 && b <= 127) return true;
+            if (a >= 224) return true;
+        }
+        if (host.startsWith('[') || host.includes(':')) {
+            return true;
+        }
+        return false;
+    }
+
+    function validateAuditUrl(rawUrl) {
+        const cleaned = (rawUrl || '').trim().toLowerCase();
+        if (!cleaned) {
+            return { valid: false, error: 'Bitte gib eine URL oder Domain ein (z. B. nelke.com).' };
+        }
+        if (cleaned.length > 512) {
+            return { valid: false, error: 'Die URL ist zu lang (maximal 512 Zeichen).' };
+        }
+        if (FORBIDDEN_URL_CHARS_RE.test(cleaned) || FORBIDDEN_ENCODED_RE.test(cleaned)) {
+            return { valid: false, error: 'Ungültige Sonderzeichen in der URL erkannt (z. B. Backslash, Leerzeichen oder Befehlszeichen sind nicht erlaubt).' };
+        }
+        if (cleaned.includes('://') && !/^https?:\/\//i.test(cleaned)) {
+            return { valid: false, error: 'Nur http:// oder https:// URLs sind zulässig.' };
+        }
+        if (!/^https?:\/\//i.test(cleaned) && /^[a-z][a-z0-9+.-]*:/i.test(cleaned)) {
+            return { valid: false, error: 'Ungültiges URL-Protokoll. Erlaubt sind nur http:// und https://.' };
+        }
+        const candidate = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+        try {
+            const parsed = new URL(candidate);
+            if (parsed.username || parsed.password) {
+                return { valid: false, error: 'Benutzerdaten (@) in der URL sind nicht erlaubt.' };
+            }
+            if (!ALLOWED_WEB_PORTS.has(parsed.port || '')) {
+                return { valid: false, error: 'Dieser Port ist nicht zulässig. Erlaubt sind nur Standard-Webports (80, 443, 8080, 8443).' };
+            }
+            const host = (parsed.hostname || '').replace(/\.+$/, '');
+            const labels = host.split('.');
+            const labelRe = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+            const tldRe = /^(?:[a-z]{2,63}|xn--[a-z0-9]{2,59})$/;
+            if (
+                (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+                isPrivateOrLocalHostname(host) ||
+                labels.length < 2 ||
+                labels.some(l => !labelRe.test(l)) ||
+                !tldRe.test(labels[labels.length - 1])
+            ) {
+                return { valid: false, error: 'Bitte gib eine gültige, öffentliche Domain oder URL ein (z. B. nelke.com).' };
+            }
+            const pathSegments = parsed.pathname.split('/').filter(Boolean);
+            if (pathSegments.some(seg => seg === '.' || seg === '..')) {
+                return { valid: false, error: 'Pfadangaben mit ".." sind nicht erlaubt.' };
+            }
+            return { valid: true, url: cleaned };
+        } catch (_) {
+            return { valid: false, error: 'Bitte gib eine gültige Domain oder URL ein (z. B. nelke.com).' };
+        }
+    }
+
     if (urlInput) {
         urlInput.addEventListener('input', () => {
-            urlInput.value = urlInput.value.toLowerCase();
+            const sanitized = urlInput.value.replace(FORBIDDEN_URL_CHARS_GLOBAL_RE, '').toLowerCase();
+            if (urlInput.value !== sanitized) {
+                const start = urlInput.selectionStart;
+                const end = urlInput.selectionEnd;
+                const removed = urlInput.value.length - sanitized.length;
+                urlInput.value = sanitized;
+                try {
+                    if (start !== null && end !== null) {
+                        const pos = Math.max(0, start - removed);
+                        urlInput.setSelectionRange(pos, Math.max(0, end - removed));
+                    }
+                } catch (_) {}
+            }
         });
     }
 
     analyzeForm.addEventListener('submit', (e) => {
         e.preventDefault();
-        triggerAudit(urlInput.value.trim().toLowerCase());
+        triggerAudit(urlInput.value);
     });
 
-    async function triggerAudit(url) {
-        if (!url) return;
-        url = url.toLowerCase();
+    async function triggerAudit(rawUrl) {
+        const validation = validateAuditUrl(rawUrl);
+        if (!validation.valid) {
+            loadingSection.style.display = 'none';
+            errorBanner.style.display = 'flex';
+            errorMsg.textContent = validation.error;
+            if (urlInput) urlInput.focus();
+            return;
+        }
+        const url = validation.url;
 
         // Reset UI States
         errorBanner.style.display = 'none';
@@ -555,7 +652,17 @@ document.addEventListener('DOMContentLoaded', () => {
             const citationsInfo = citationDetail.info.replace("Referenz-URLs: ", "").split(", ");
             citationsInfo.forEach(link => {
                 const li = document.createElement('li');
-                li.innerHTML = `<a href="${link}" target="_blank" rel="noopener noreferrer">${link}</a>`;
+                const trimmedLink = (link || '').trim();
+                if (/^https?:\/\//i.test(trimmedLink)) {
+                    const a = document.createElement('a');
+                    a.href = trimmedLink;
+                    a.target = '_blank';
+                    a.rel = 'noopener noreferrer';
+                    a.textContent = trimmedLink;
+                    li.appendChild(a);
+                } else {
+                    li.textContent = trimmedLink;
+                }
                 eeatCitationsList.appendChild(li);
             });
         } else {
@@ -571,7 +678,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 
                 if (banner) {
                     if (textReport.is_ai_analyzed) {
-                        const modelUsed = textReport.ai_model || 'gemini-2.5-flash';
+                        const modelUsed = textReport.ai_model || 'gemini-4-hydrogen';
                         banner.style.backgroundColor = 'rgba(99, 102, 241, 0.15)';
                         banner.style.border = '1px solid rgba(99, 102, 241, 0.25)';
                         banner.style.color = '#a5b4fc';
@@ -860,7 +967,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
                             </svg>
                         </span>
-                        <span class="domain-name">${dom}</span>
+                        <span class="domain-name">${escapeHtml(dom)}</span>
                     </div>
                     <div class="domain-meta-side">
                         <span class="badge ${getScoreBadgeClass(lastRun.overall_score)}">Letzter Score: ${lastRun.overall_score}</span>
@@ -2100,7 +2207,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!adminApiKeyStatusBadge) return;
         if (hasKey) {
             adminApiKeyStatusBadge.className = 'badge badge-success';
-            adminApiKeyStatusBadge.textContent = `KI Aktiv (${modelId || 'gemini-2.5-flash'})`;
+            adminApiKeyStatusBadge.textContent = `KI Aktiv (${modelId || 'gemini-4-hydrogen'})`;
         } else {
             adminApiKeyStatusBadge.className = 'badge badge-warning';
             adminApiKeyStatusBadge.textContent = 'Kein API-Key (Lokale Heuristik)';
@@ -2126,7 +2233,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (adminGeminiKeyInput) {
                 adminGeminiKeyInput.value = data.gemini_api_key || '';
             }
-            renderAdminModelsDropdown(data.available_models || [], data.gemini_model || 'gemini-2.5-flash');
+            renderAdminModelsDropdown(data.available_models || [], data.gemini_model || 'gemini-4-hydrogen');
             updateApiKeyBadge(data.has_api_key, data.gemini_model);
         } catch (e) {
             console.error('Fehler beim Laden der Admin-KI-Einstellungen:', e);
@@ -2136,7 +2243,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (adminFetchModelsBtn) {
         adminFetchModelsBtn.addEventListener('click', async () => {
             const keyVal = adminGeminiKeyInput ? adminGeminiKeyInput.value.trim() : '';
-            const currentModel = adminGeminiModelSelect ? adminGeminiModelSelect.value : 'gemini-2.5-flash';
+            const currentModel = adminGeminiModelSelect ? adminGeminiModelSelect.value : 'gemini-4-hydrogen';
             adminFetchModelsBtn.disabled = true;
             try {
                 const resp = await fetch('/api/admin/models', {
@@ -2162,7 +2269,7 @@ document.addEventListener('DOMContentLoaded', () => {
         adminAiSettingsForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             const keyVal = adminGeminiKeyInput ? adminGeminiKeyInput.value.trim() : '';
-            const modelVal = adminGeminiModelSelect ? adminGeminiModelSelect.value : 'gemini-2.5-flash';
+            const modelVal = adminGeminiModelSelect ? adminGeminiModelSelect.value : 'gemini-4-hydrogen';
 
             try {
                 const resp = await fetch('/api/admin/settings', {
