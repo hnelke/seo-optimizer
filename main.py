@@ -2,10 +2,12 @@ import os
 import json
 import hmac
 import time
+import asyncio
 import secrets
 import hashlib
 import datetime
 import urllib.parse
+from contextlib import asynccontextmanager
 from typing import Optional, List
 from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.responses import FileResponse, HTMLResponse
@@ -139,10 +141,107 @@ load_dotenv()
 
 from analyzer import fetch_and_analyze, validate_public_url
 
+gemini_expiry_task: Optional[asyncio.Task] = None
+
+
+def get_gemini_key_expiry_state() -> tuple[Optional[int], int]:
+    """Returns (expires_at_epoch_or_None, configured_ttl_minutes)."""
+    load_dotenv()
+    raw_exp = os.environ.get("GEMINI_API_KEY_EXPIRES_AT", "").strip()
+    raw_ttl = os.environ.get("GEMINI_API_KEY_TTL_MINUTES", "15").strip()
+
+    try:
+        ttl_minutes = max(0, min(1440, int(raw_ttl))) if raw_ttl else 15
+    except ValueError:
+        ttl_minutes = 15
+
+    expires_at: Optional[int] = None
+    if raw_exp:
+        try:
+            parsed_exp = int(raw_exp)
+            if parsed_exp > 0:
+                expires_at = parsed_exp
+        except ValueError:
+            expires_at = None
+
+    return expires_at, ttl_minutes
+
+
+def cleanup_expired_gemini_key() -> bool:
+    """Removes GEMINI_API_KEY from .env and os.environ if its expiration timestamp has passed."""
+    load_dotenv()
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    raw_exp = os.environ.get("GEMINI_API_KEY_EXPIRES_AT", "").strip()
+
+    if not api_key or api_key == "your_gemini_api_key_here":
+        if raw_exp:
+            update_dotenv_values({"GEMINI_API_KEY_EXPIRES_AT": ""})
+        return False
+
+    if not raw_exp:
+        return False
+
+    try:
+        expires_at = int(raw_exp)
+    except ValueError:
+        update_dotenv_values({"GEMINI_API_KEY_EXPIRES_AT": ""})
+        return False
+
+    if expires_at > 0 and time.time() >= expires_at:
+        update_dotenv_values({
+            "GEMINI_API_KEY": "",
+            "GEMINI_API_KEY_EXPIRES_AT": ""
+        })
+        print("[INFO] Google Gemini API-Key ist abgelaufen und wurde automatisch aus .env entfernt.")
+        return True
+
+    return False
+
+
+def schedule_gemini_key_expiry(expires_at: Optional[int]) -> None:
+    """Schedules (or cancels) a background task that removes GEMINI_API_KEY at expires_at."""
+    global gemini_expiry_task
+    if gemini_expiry_task and not gemini_expiry_task.done():
+        gemini_expiry_task.cancel()
+        gemini_expiry_task = None
+
+    if not expires_at or expires_at <= 0:
+        return
+
+    async def _expire_after_delay(target_ts: int):
+        try:
+            delay = max(0.0, target_ts - time.time())
+            await asyncio.sleep(delay)
+            cleanup_expired_gemini_key()
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"[WARNING] Fehler beim automatischen Entfernen des Gemini API-Keys: {e}")
+
+    try:
+        loop = asyncio.get_running_loop()
+        gemini_expiry_task = loop.create_task(_expire_after_delay(expires_at))
+    except RuntimeError:
+        pass
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    cleanup_expired_gemini_key()
+    expires_at, _ = get_gemini_key_expiry_state()
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if api_key and api_key != "your_gemini_api_key_here" and expires_at:
+        schedule_gemini_key_expiry(expires_at)
+    yield
+    if gemini_expiry_task and not gemini_expiry_task.done():
+        gemini_expiry_task.cancel()
+
+
 app = FastAPI(
     title="SEO & KI-Readiness Analyzer",
     description="Ein Tool zur Auditierung von Webseiten auf traditionelles SEO und Google AI Overviews Bereitschaft mit Historie.",
-    version="2.0.0"
+    version="2.0.0",
+    lifespan=lifespan
 )
 
 # Admin Authentication Helpers
@@ -262,6 +361,7 @@ class BulkDeleteRequest(BaseModel):
 class AdminSettingsRequest(BaseModel):
     gemini_api_key: Optional[str] = ""
     gemini_model: Optional[str] = "gemini-4-hydrogen"
+    ttl_minutes: Optional[int] = 15
 
 class AdminModelsRequest(BaseModel):
     gemini_api_key: Optional[str] = None
@@ -335,6 +435,7 @@ async def api_analyze(request: AnalyzeRequest):
         raise HTTPException(status_code=400, detail=str(ve))
 
     try:
+        cleanup_expired_gemini_key()
         load_dotenv()
         # Pass the api key to fetch_and_analyze if provided in request
         report = await fetch_and_analyze(url, gemini_api_key=request.gemini_api_key)
@@ -437,7 +538,8 @@ async def api_admin_logout(authorization: Optional[str] = Header(None)):
 
 @app.get("/api/admin/settings")
 async def api_get_admin_settings(_admin: str = Depends(require_admin)):
-    """Returns the current Google Gemini API Key and LLM model configured on the server."""
+    """Returns the current Google Gemini API Key, expiration metadata, and LLM model configured on the server."""
+    cleanup_expired_gemini_key()
     load_dotenv()
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if api_key == "your_gemini_api_key_here":
@@ -445,16 +547,21 @@ async def api_get_admin_settings(_admin: str = Depends(require_admin)):
     model = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
     if model.startswith("models/"):
         model = model[len("models/"):]
+    expires_at, ttl_minutes = get_gemini_key_expiry_state()
+    remaining_seconds = max(0, expires_at - int(time.time())) if (api_key and expires_at) else None
     return {
         "gemini_api_key": api_key,
         "has_api_key": bool(api_key),
         "gemini_model": model,
-        "available_models": DEFAULT_GEMINI_MODELS
+        "available_models": DEFAULT_GEMINI_MODELS,
+        "ttl_minutes": ttl_minutes,
+        "expires_at": expires_at if (api_key and expires_at) else None,
+        "remaining_seconds": remaining_seconds
     }
 
 @app.put("/api/admin/settings")
 async def api_save_admin_settings(request: AdminSettingsRequest, _admin: str = Depends(require_admin)):
-    """Saves the Google Gemini API Key and selected LLM model to .env on the server."""
+    """Saves the Google Gemini API Key (with optional auto-expiry TTL) and selected LLM model to .env."""
     api_key = (request.gemini_api_key or "").strip()
     model = (request.gemini_model or "gemini-4-hydrogen").strip()
     if model.startswith("models/"):
@@ -462,16 +569,50 @@ async def api_save_admin_settings(request: AdminSettingsRequest, _admin: str = D
     if not model:
         model = "gemini-4-hydrogen"
 
+    ttl_val = 15 if request.ttl_minutes is None else max(0, min(1440, int(request.ttl_minutes)))
+
     try:
-        update_dotenv_values({
-            "GEMINI_API_KEY": api_key,
-            "GEMINI_MODEL": model
-        })
+        if api_key and ttl_val > 0:
+            expires_at = int(time.time()) + (ttl_val * 60)
+            update_dotenv_values({
+                "GEMINI_API_KEY": api_key,
+                "GEMINI_MODEL": model,
+                "GEMINI_API_KEY_EXPIRES_AT": str(expires_at),
+                "GEMINI_API_KEY_TTL_MINUTES": str(ttl_val)
+            })
+            schedule_gemini_key_expiry(expires_at)
+            msg = f"Google API-Key (Auto-Löschung nach {ttl_val} Min.) und LLM-Modell in .env gespeichert."
+            remaining_seconds = ttl_val * 60
+        elif api_key:
+            expires_at = None
+            update_dotenv_values({
+                "GEMINI_API_KEY": api_key,
+                "GEMINI_MODEL": model,
+                "GEMINI_API_KEY_EXPIRES_AT": "",
+                "GEMINI_API_KEY_TTL_MINUTES": "0"
+            })
+            schedule_gemini_key_expiry(None)
+            msg = "Google API-Key (dauerhaft) und LLM-Modell in .env gespeichert."
+            remaining_seconds = None
+        else:
+            expires_at = None
+            update_dotenv_values({
+                "GEMINI_API_KEY": "",
+                "GEMINI_MODEL": model,
+                "GEMINI_API_KEY_EXPIRES_AT": ""
+            })
+            schedule_gemini_key_expiry(None)
+            msg = "Google API-Key entfernt und LLM-Modell in .env gespeichert."
+            remaining_seconds = None
+
         return {
             "status": "success",
-            "message": "Google API-Key und LLM-Modell erfolgreich in der .env gespeichert.",
+            "message": msg,
             "has_api_key": bool(api_key),
-            "gemini_model": model
+            "gemini_model": model,
+            "ttl_minutes": ttl_val,
+            "expires_at": expires_at,
+            "remaining_seconds": remaining_seconds
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Fehler beim Speichern in .env: {str(e)}")
@@ -480,6 +621,7 @@ async def api_save_admin_settings(request: AdminSettingsRequest, _admin: str = D
 async def api_fetch_gemini_models(request: AdminModelsRequest, _admin: str = Depends(require_admin)):
     """Fetches live available Gemini models from the Google Generative Language API."""
     import httpx
+    cleanup_expired_gemini_key()
     load_dotenv()
     api_key = (request.gemini_api_key if request.gemini_api_key is not None else os.environ.get("GEMINI_API_KEY", "")).strip()
     if not api_key or api_key == "your_gemini_api_key_here":

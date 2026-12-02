@@ -1645,6 +1645,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const adminAiSettingsForm = document.getElementById('adminAiSettingsForm');
     const adminGeminiKeyInput = document.getElementById('adminGeminiKeyInput');
     const toggleGeminiKeyBtn = document.getElementById('toggleGeminiKeyBtn');
+    const adminGeminiTtlSelect = document.getElementById('adminGeminiTtlSelect');
+    const adminKeyExpiryHint = document.getElementById('adminKeyExpiryHint');
     const adminGeminiModelSelect = document.getElementById('adminGeminiModelSelect');
     const adminFetchModelsBtn = document.getElementById('adminFetchModelsBtn');
     const adminModelDescText = document.getElementById('adminModelDescText');
@@ -1656,6 +1658,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let adminFilteredRuns = [];
     let adminSelectedKeys = new Set(); // format: `${domain}|||${timestamp}`
     let adminModelsCatalog = [];
+    let adminKeyExpiryTimer = null;
 
     function setupPasswordToggle(toggleBtn, inputEl) {
         if (!toggleBtn || !inputEl) return;
@@ -1711,6 +1714,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function closeModal(modalEl) {
         if (!modalEl) return;
+        if (modalEl === adminManageModal) {
+            stopAdminKeyExpiryCountdown();
+        }
         modalEl.classList.remove('show');
         modalEl.setAttribute('aria-hidden', 'true');
         setTimeout(() => {
@@ -2203,11 +2209,66 @@ document.addEventListener('DOMContentLoaded', () => {
         adminGeminiModelSelect.addEventListener('change', updateAdminModelDescription);
     }
 
-    function updateApiKeyBadge(hasKey, modelId) {
+    function stopAdminKeyExpiryCountdown() {
+        if (adminKeyExpiryTimer) {
+            clearInterval(adminKeyExpiryTimer);
+            adminKeyExpiryTimer = null;
+        }
+    }
+
+    function formatRemainingMMSS(totalSeconds) {
+        const secs = Math.max(0, Math.floor(totalSeconds));
+        const m = Math.floor(secs / 60);
+        const s = secs % 60;
+        return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    function startAdminKeyExpiryCountdown(hasKey, modelId, expiresAt) {
+        stopAdminKeyExpiryCountdown();
+        updateApiKeyBadge(hasKey, modelId, expiresAt);
+
+        if (!hasKey || !expiresAt) {
+            if (adminKeyExpiryHint) {
+                adminKeyExpiryHint.textContent = hasKey
+                    ? 'Aktiver API-Key ist dauerhaft gespeichert (keine automatische Löschung).'
+                    : 'Nach Ablauf der gewählten Zeit wird der API-Key automatisch wieder aus der .env gelöscht.';
+            }
+            return;
+        }
+
+        const tick = () => {
+            const remaining = Math.max(0, Math.floor(expiresAt - Date.now() / 1000));
+            if (remaining <= 0) {
+                stopAdminKeyExpiryCountdown();
+                if (adminGeminiKeyInput) adminGeminiKeyInput.value = '';
+                updateApiKeyBadge(false, modelId, null);
+                if (adminKeyExpiryHint) {
+                    adminKeyExpiryHint.textContent = 'Der API-Key ist abgelaufen und wurde automatisch aus der .env entfernt.';
+                }
+                showAdminSettingsFeedback('Der Google Gemini API-Key ist abgelaufen und wurde automatisch vom Server entfernt.', 'success');
+                return;
+            }
+            const formatted = formatRemainingMMSS(remaining);
+            updateApiKeyBadge(true, modelId, expiresAt, formatted);
+            if (adminKeyExpiryHint) {
+                adminKeyExpiryHint.textContent = `Aktiver API-Key wird in ${formatted} Min. automatisch aus der .env gelöscht.`;
+            }
+        };
+
+        tick();
+        adminKeyExpiryTimer = setInterval(tick, 1000);
+    }
+
+    function updateApiKeyBadge(hasKey, modelId, expiresAt = null, formattedRemaining = null) {
         if (!adminApiKeyStatusBadge) return;
         if (hasKey) {
             adminApiKeyStatusBadge.className = 'badge badge-success';
-            adminApiKeyStatusBadge.textContent = `KI Aktiv (${modelId || 'gemini-4-hydrogen'})`;
+            const modelText = modelId || 'gemini-4-hydrogen';
+            if (expiresAt && formattedRemaining) {
+                adminApiKeyStatusBadge.textContent = `KI Aktiv (${modelText} · ${formattedRemaining})`;
+            } else {
+                adminApiKeyStatusBadge.textContent = `KI Aktiv (${modelText})`;
+            }
         } else {
             adminApiKeyStatusBadge.className = 'badge badge-warning';
             adminApiKeyStatusBadge.textContent = 'Kein API-Key (Lokale Heuristik)';
@@ -2233,8 +2294,19 @@ document.addEventListener('DOMContentLoaded', () => {
             if (adminGeminiKeyInput) {
                 adminGeminiKeyInput.value = data.gemini_api_key || '';
             }
+            if (adminGeminiTtlSelect) {
+                const ttlStr = String(data.ttl_minutes !== undefined && data.ttl_minutes !== null ? data.ttl_minutes : 15);
+                if ([...adminGeminiTtlSelect.options].some(o => o.value === ttlStr)) {
+                    adminGeminiTtlSelect.value = ttlStr;
+                } else {
+                    adminGeminiTtlSelect.value = '15';
+                }
+            }
             renderAdminModelsDropdown(data.available_models || [], data.gemini_model || 'gemini-4-hydrogen');
-            updateApiKeyBadge(data.has_api_key, data.gemini_model);
+            const expiresAt = data.remaining_seconds !== null && data.remaining_seconds !== undefined
+                ? Math.floor(Date.now() / 1000) + data.remaining_seconds
+                : data.expires_at;
+            startAdminKeyExpiryCountdown(data.has_api_key, data.gemini_model, expiresAt);
         } catch (e) {
             console.error('Fehler beim Laden der Admin-KI-Einstellungen:', e);
         }
@@ -2270,6 +2342,8 @@ document.addEventListener('DOMContentLoaded', () => {
             e.preventDefault();
             const keyVal = adminGeminiKeyInput ? adminGeminiKeyInput.value.trim() : '';
             const modelVal = adminGeminiModelSelect ? adminGeminiModelSelect.value : 'gemini-4-hydrogen';
+            const parsedTtl = adminGeminiTtlSelect ? parseInt(adminGeminiTtlSelect.value, 10) : 15;
+            const ttlMinutes = Number.isNaN(parsedTtl) ? 15 : parsedTtl;
 
             try {
                 const resp = await fetch('/api/admin/settings', {
@@ -2277,14 +2351,18 @@ document.addEventListener('DOMContentLoaded', () => {
                     headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({
                         gemini_api_key: keyVal,
-                        gemini_model: modelVal
+                        gemini_model: modelVal,
+                        ttl_minutes: ttlMinutes
                     })
                 });
                 const data = await resp.json();
                 if (!resp.ok) {
                     throw new Error(data.detail || 'Fehler beim Speichern der Einstellungen.');
                 }
-                updateApiKeyBadge(data.has_api_key, data.gemini_model);
+                const expiresAt = data.remaining_seconds !== null && data.remaining_seconds !== undefined
+                    ? Math.floor(Date.now() / 1000) + data.remaining_seconds
+                    : data.expires_at;
+                startAdminKeyExpiryCountdown(data.has_api_key, data.gemini_model, expiresAt);
                 showAdminSettingsFeedback(data.message || 'Einstellungen gespeichert.', 'success');
             } catch (err) {
                 showAdminSettingsFeedback(err.message, 'error');

@@ -836,6 +836,17 @@
                             </div>
 
                             <div class="form-control-group" style="margin-top: 1.25rem;">
+                                <label for="adminGeminiTtlSelect">API-Key automatisch entfernen nach</label>
+                                <select id="adminGeminiTtlSelect" class="admin-model-select">
+                                    <option value="15" selected>15 Minuten (Empfohlen)</option>
+                                    <option value="30">30 Minuten</option>
+                                    <option value="60">60 Minuten</option>
+                                    <option value="0">Nie (dauerhaft in .env speichern)</option>
+                                </select>
+                                <span class="field-hint" id="adminKeyExpiryHint">Nach Ablauf der gewählten Zeit wird der API-Key automatisch wieder aus der .env gelöscht.</span>
+                            </div>
+
+                            <div class="form-control-group" style="margin-top: 1.25rem;">
                                 <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.35rem;">
                                     <label for="adminGeminiModelSelect" style="margin-bottom: 0;">Aktives LLM-Modell (<code>GEMINI_MODEL</code>)</label>
                                     <button type="button" class="btn btn-secondary btn-sm" id="adminFetchModelsBtn" style="padding: 0.3rem 0.75rem; font-size: 0.78rem;">
@@ -892,6 +903,6 @@
     </div>
 
     <!-- JS Logic -->
-    <script src="/static/app.js?v=2.3"></script>
+    <script src="/static/app.js?v=2.4"></script>
 </body>
 </html>
